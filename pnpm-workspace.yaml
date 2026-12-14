@@ -1,0 +1,13 @@
+packages:
+  - apps/*
+
+# pnpm 10 skips dependency install scripts unless they are listed here.
+onlyBuiltDependencies:
+  - esbuild
+
+# Optional native add-ons and telemetry hooks this project does not need.
+ignoredBuiltDependencies:
+  - '@scarf/scarf'
+  - cpu-features
+  - protobufjs
+  - ssh2

@@ -1,0 +1,99 @@
+name: ticket-booking
+
+# One image runs both the API and the one-off migration job.
+x-api-image: &api-image
+  image: ticket-booking-api
+  build:
+    context: .
+    dockerfile: apps/api/Dockerfile
+
+x-database-url: &database-url postgres://${POSTGRES_USER:-ticketing}:${POSTGRES_PASSWORD:-ticketing}@postgres:5432/${POSTGRES_DB:-ticketing}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ticketing}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ticketing}
+      POSTGRES_DB: ${POSTGRES_DB:-ticketing}
+    ports:
+      - '127.0.0.1:${POSTGRES_HOST_PORT:-55432}:5432'
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    image: redis:8-alpine
+    # Pure cache: no persistence. volatile-lru evicts only keys with a TTL, so the
+    # feature-flag keys (no TTL) are never evicted under memory pressure.
+    command:
+      - redis-server
+      - --save
+      - ''
+      - --appendonly
+      - 'no'
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - volatile-lru
+    ports:
+      - '127.0.0.1:${REDIS_HOST_PORT:-56379}:6379'
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  # Applies migrations and seeds the two demo concerts, then exits. The API starts only after it succeeds.
+  migrate:
+    <<: *api-image
+    command: ['node', 'dist/infrastructure/database/cli.js', 'migrate', 'seed']
+    environment:
+      DATABASE_URL: *database-url
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Stateless: run several with `docker compose up --scale api=3`. Not published on the host; nginx fronts it.
+  api:
+    <<: *api-image
+    init: true
+    # Brings a crashed API back. It does not resurrect the stack when Docker itself restarts.
+    restart: on-failure
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DATABASE_URL: *database-url
+      REDIS_URL: redis://redis:6379
+      CORS_ORIGINS: http://localhost:${WEB_PORT:-8080}
+      API_DOCS_ENABLED: 'true'
+      TRUST_PROXY_HOPS: 1
+      HOLD_TTL_SECONDS: ${HOLD_TTL_SECONDS:-300}
+      MAX_TICKETS_PER_TIER: ${MAX_TICKETS_PER_TIER:-8}
+    expose:
+      - '3000'
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      # Started, not healthy: the API runs without its cache.
+      redis:
+        condition: service_started
+
+  # nginx: serves the React build and proxies /api to the API containers.
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    ports:
+      - '127.0.0.1:${WEB_PORT:-8080}:8080'
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
